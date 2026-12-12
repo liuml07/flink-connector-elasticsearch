@@ -518,6 +518,15 @@ will need to wait until Elasticsearch node queues have enough capacity for
 all the pending requests, or until the maximum number of retries has been reached.
 </p>
 
+#### Failure Handling in the Elasticsearch 8 Sink
+
+The Elasticsearch 8 sink fails the job on non-retryable bulk item errors. Earlier versions of the connector retried every failed item indefinitely, so a job whose items kept failing kept running while its checkpoints could stall; such a job now fails. Correct the documents, requests, ingest pipelines or index configuration before upgrading.
+
+- Retried until they succeed, with no retry limit or backoff policy: transient failures (408, 429, 502, 503 and 504) and version conflicts (409) of updates without a sequence-number precondition. A lasting failure, such as a 503 for an index whose primary shards are unavailable, delays checkpoints until it is resolved.
+- Failing the job: all other item errors, for example malformed documents (400), authorization failures (403), updates of missing documents (404), version conflicts (409) of index, create and delete operations or of updates with a fixed sequence number, and internal errors (500) such as documents rejected by an ingest pipeline `fail` processor. A 500 can also be transient, for example when a node stays unavailable for longer than the bulk timeout; the job then recovers through its restart strategy.
+
+Records are written at least once, so after a failover a `create` operation, or a write with a fixed sequence number or an `external` version, can conflict with its own earlier write and fail the job again. Use index or upsert operations with deterministic ids to keep writes idempotent.
+
 ### Configuring the Internal Bulk Processor
 
 The internal `BulkProcessor` can be further configured for its behaviour

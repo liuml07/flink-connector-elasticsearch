@@ -35,6 +35,8 @@ The connector can operate in upsert mode for exchanging UPDATE/DELETE messages w
 
 If no primary key is defined on the DDL, the connector can only operate in append mode for exchanging INSERT only messages with external system.
 
+**Behaviour change in the Elasticsearch 8 sink:** Non-retryable bulk item errors now fail the job instead of being retried indefinitely. Jobs whose bulk items kept failing and being retried, for example because of invalid documents, permission errors or documents rejected by an ingest pipeline, will fail after upgrading. Correct the documents, ingest pipelines or index configuration; see [failure handling in the Elasticsearch 8 sink]({{< ref "docs/connectors/datastream/elasticsearch" >}}#failure-handling-in-the-elasticsearch-8-sink) for the retried statuses.
+
 Dependencies
 ------------
 

@@ -21,6 +21,7 @@
 
 package org.apache.flink.connector.elasticsearch.sink;
 
+import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.connector.sink2.WriterInitContext;
 import org.apache.flink.connector.base.sink.throwable.FatalExceptionClassifier;
 import org.apache.flink.connector.base.sink.writer.AsyncSinkWriter;
@@ -36,6 +37,8 @@ import co.elastic.clients.elasticsearch.ElasticsearchAsyncClient;
 import co.elastic.clients.elasticsearch.core.BulkRequest;
 import co.elastic.clients.elasticsearch.core.BulkResponse;
 import co.elastic.clients.elasticsearch.core.bulk.BulkOperation;
+import co.elastic.clients.elasticsearch.core.bulk.BulkResponseItem;
+import co.elastic.clients.elasticsearch.core.bulk.UpdateOperation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -56,6 +59,12 @@ import static org.apache.flink.util.Preconditions.checkNotNull;
  */
 public class Elasticsearch8AsyncWriter<InputT> extends AsyncSinkWriter<InputT, Operation> {
     private static final Logger LOG = LoggerFactory.getLogger(Elasticsearch8AsyncWriter.class);
+
+    /**
+     * Maximum number of non-retryable bulk item failures attached to the job failure, so a batch of
+     * uniformly malformed documents does not produce one exception per item.
+     */
+    @VisibleForTesting static final int MAX_REPORTED_ITEM_FAILURES = 10;
 
     private final ElasticsearchAsyncClient esClient;
 
@@ -138,7 +147,11 @@ public class Elasticsearch8AsyncWriter<InputT> extends AsyncSinkWriter<InputT, O
                                 handleFailedRequest(requestEntries, resultHandler, error);
                             } else if (response.errors()) {
                                 handlePartiallyFailedRequest(
-                                        requestEntries, resultHandler, response);
+                                        requestEntries,
+                                        resultHandler,
+                                        response,
+                                        numRecordsOutErrorsCounter,
+                                        numRecordsSendPartialFailureCounter);
                             } else {
                                 handleSuccessfulRequest(resultHandler, response);
                             }
@@ -161,26 +174,77 @@ public class Elasticsearch8AsyncWriter<InputT> extends AsyncSinkWriter<InputT, O
         }
     }
 
-    private void handlePartiallyFailedRequest(
+    /**
+     * Completes a bulk request whose response contains failed items, either by failing the sink if
+     * any failed item is not retryable or by retrying all failed items. Every failed item is
+     * counted in {@code numRecordsOutErrorsCounter}; only retried items are counted in {@code
+     * numRecordsSendPartialFailureCounter}.
+     */
+    @VisibleForTesting
+    static void handlePartiallyFailedRequest(
             List<Operation> requestEntries,
             ResultHandler<Operation> resultHandler,
-            BulkResponse response) {
+            BulkResponse response,
+            Counter numRecordsOutErrorsCounter,
+            Counter numRecordsSendPartialFailureCounter) {
         LOG.debug("The BulkRequest has failed partially. Response: {}", response);
-        ArrayList<Operation> failedItems = new ArrayList<>();
+
+        ArrayList<Operation> failedItemsToRetry = new ArrayList<>();
+        int totalFailedItems = 0;
+        int nonRetryableItems = 0;
+        FlinkRuntimeException nonRetryableException = null;
+
         for (int i = 0; i < response.items().size(); i++) {
-            if (response.items().get(i).error() != null) {
-                failedItems.add(requestEntries.get(i));
+            BulkResponseItem responseItem = response.items().get(i);
+            if (responseItem.error() != null) {
+                totalFailedItems++;
+                if (isOperationRetryable(responseItem.status(), requestEntries.get(i))) {
+                    failedItemsToRetry.add(requestEntries.get(i));
+                } else {
+                    nonRetryableItems++;
+                    LOG.debug("Non-retryable Elasticsearch bulk item: {}", responseItem);
+                    if (nonRetryableItems > MAX_REPORTED_ITEM_FAILURES) {
+                        continue;
+                    }
+                    FlinkRuntimeException itemFailure =
+                            new FlinkRuntimeException(
+                                    String.format(
+                                            "Elasticsearch bulk item failed: status=%d, type=%s, index=%s, id=%s, reason=%s",
+                                            responseItem.status(),
+                                            responseItem.error().type(),
+                                            responseItem.index(),
+                                            responseItem.id(),
+                                            responseItem.error().reason()));
+                    if (nonRetryableException == null) {
+                        nonRetryableException = itemFailure;
+                    } else {
+                        nonRetryableException.addSuppressed(itemFailure);
+                    }
+                }
             }
         }
 
-        numRecordsOutErrorsCounter.inc(failedItems.size());
-        numRecordsSendPartialFailureCounter.inc(failedItems.size());
+        numRecordsOutErrorsCounter.inc(totalFailedItems);
         LOG.info(
-                "The BulkRequest with {} operation(s) has {} failure(s). It took {}ms",
+                "The BulkRequest with {} operation(s) has {} failure(s), {} retryable. It took {}ms",
                 requestEntries.size(),
-                failedItems.size(),
+                totalFailedItems,
+                failedItemsToRetry.size(),
                 response.took());
-        resultHandler.retryForEntries(failedItems);
+
+        if (nonRetryableException != null) {
+            if (nonRetryableItems > MAX_REPORTED_ITEM_FAILURES) {
+                nonRetryableException.addSuppressed(
+                        new FlinkRuntimeException(
+                                String.format(
+                                        "%d more non-retryable Elasticsearch bulk item failure(s) omitted",
+                                        nonRetryableItems - MAX_REPORTED_ITEM_FAILURES)));
+            }
+            resultHandler.completeExceptionally(nonRetryableException);
+        } else {
+            numRecordsSendPartialFailureCounter.inc(failedItemsToRetry.size());
+            resultHandler.retryForEntries(failedItemsToRetry);
+        }
     }
 
     private void handleSuccessfulRequest(
@@ -194,6 +258,41 @@ public class Elasticsearch8AsyncWriter<InputT> extends AsyncSinkWriter<InputT, O
 
     private boolean isRetryable(Throwable error) {
         return !ELASTICSEARCH_FATAL_EXCEPTION_CLASSIFIER.isFatal(error, getFatalExceptionCons());
+    }
+
+    /**
+     * Returns whether a failed bulk item can succeed if it is sent again. Transient failures (408,
+     * 429, 502, 503 and 504) and update conflicts without a sequence-number precondition are
+     * retried. Other statuses, including 500, are not: Elasticsearch also reports deterministic
+     * errors such as an ingest pipeline {@code fail} processor as 500. A transient 500, for example
+     * a node that stays unavailable for longer than the bulk timeout, fails the job, which then
+     * recovers through its restart strategy.
+     */
+    @VisibleForTesting
+    static boolean isOperationRetryable(int status, Operation operation) {
+        switch (status) {
+            case 408: // Request Timeout
+            case 429: // Too Many Requests, e.g. a rejected execution or a tripped circuit breaker
+            case 502: // Bad Gateway
+            case 503: // Service Unavailable, e.g. an unavailable primary shard
+            case 504: // Gateway Timeout
+                return true;
+            case 409: // Conflict
+                return isUnconditionalUpdate(operation);
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Only an update without {@code if_seq_no} can succeed after a version conflict, because it is
+     * applied to whatever version of the document is current. Index, create and delete operations
+     * conflict because of a sequence number, an external version or an existing document, which a
+     * retry does not change.
+     */
+    private static boolean isUnconditionalUpdate(Operation operation) {
+        return operation.getBulkOperationVariant() instanceof UpdateOperation
+                && ((UpdateOperation<?, ?>) operation.getBulkOperationVariant()).ifSeqNo() == null;
     }
 
     @Override

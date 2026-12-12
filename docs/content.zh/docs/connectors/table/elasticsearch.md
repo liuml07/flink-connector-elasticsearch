@@ -35,6 +35,8 @@ Elasticsearch 连接器允许将数据写入到 Elasticsearch 引擎的索引中
 
 如果 DDL 中没有定义主键，那么连接器只能工作在 append 模式，只能与外部系统交换 INSERT 消息。
 
+**Behaviour change in the Elasticsearch 8 sink:** Non-retryable bulk item errors now fail the job instead of being retried indefinitely. Jobs whose bulk items kept failing and being retried, for example because of invalid documents, permission errors or documents rejected by an ingest pipeline, will fail after upgrading. Correct the documents, ingest pipelines or index configuration; see [failure handling in the Elasticsearch 8 sink]({{< ref "docs/connectors/datastream/elasticsearch" >}}#failure-handling-in-the-elasticsearch-8-sink) for the retried statuses.
+
 依赖
 ------------
 
